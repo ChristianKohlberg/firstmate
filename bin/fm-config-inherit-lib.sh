@@ -6,9 +6,11 @@
 # profile rules, primary config/crew-harness=codex makes a secondmate's crewmates
 # spawn on codex too, primary config/backlog-backend=manual makes that home
 # hand-edit backlog files too, primary config/backend pins that home's local
-# runtime-backend default for future spawns, and primary
+# runtime-backend default for future spawns, primary
 # config/herdr-presentation-spaces enables the same default-off Herdr presentation
-# projection). It also pushes the one primary-authoritative shared
+# projection, and primary config/github-enterprise-host makes a secondmate accept
+# and merge pull requests on the same GitHub Enterprise Server host). It also
+# pushes the one primary-authoritative shared
 # captain-preference file, data/captain-shared.md, into each secondmate home's
 # data/ as a read-only copy.
 #
@@ -42,7 +44,7 @@ FM_SHARED_CAPTAIN_MODE="444"
 # The declared inheritable set (space-separated, config-dir-relative item paths).
 # Extend here to inherit more of the primary's local config; override via the
 # environment only in tests. Items must not contain whitespace.
-FM_INHERITABLE_CONFIG="${FM_INHERITABLE_CONFIG:-crew-dispatch.json crew-harness backlog-backend backend herdr-presentation-spaces}"
+FM_INHERITABLE_CONFIG="${FM_INHERITABLE_CONFIG:-crew-dispatch.json crew-harness backlog-backend backend herdr-presentation-spaces github-enterprise-host}"
 
 fm_inherit_file_mode() {
   if [ "$(uname)" = Darwin ]; then

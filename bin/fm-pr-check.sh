@@ -22,6 +22,13 @@ if [ "$#" -ne 2 ]; then
 fi
 ID=$1
 RAW_URL=$2
+# A malformed config/github-enterprise-host is refused loudly here rather than
+# silently narrowing back to github.com, so a typo cannot masquerade as an
+# invalid URL or widen the accepted host set.
+if ! fm_pr_github_enterprise_host >/dev/null; then
+  echo "error: invalid config/github-enterprise-host" >&2
+  exit 2
+fi
 if ! fm_pr_task_id_valid "$ID" || ! fm_pr_url_parse "$RAW_URL"; then
   echo "error: invalid PR check request" >&2
   exit 2
@@ -72,7 +79,7 @@ fi
 WT=$(grep '^worktree=' "$META" | tail -1 | cut -d= -f2- || true)
 PR_HEAD=
 if [ "$PROVIDER" = github ] && [ -n "$WT" ] && [ -d "$WT" ] && command -v gh >/dev/null 2>&1; then
-  if REMOTE_HEAD=$(cd "$WT" && gh pr view "$URL" --json headRefOid -q .headRefOid 2>/dev/null) \
+  if REMOTE_HEAD=$(cd "$WT" && GH_HOST="$HOST" gh pr view "$URL" --json headRefOid -q .headRefOid 2>/dev/null) \
     && fm_pr_head_valid "$REMOTE_HEAD"; then
     PR_HEAD=$REMOTE_HEAD
   fi

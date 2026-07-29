@@ -3330,7 +3330,179 @@ test_gitlab_merged_poll_retires() {
   pass "GitHub and GitLab exact merged results share one retirement path"
 }
 
+test_github_enterprise_host_config() {
+  local dir cfg url ehost=acme-alvara.ghe.com rc bad sidecar
+  # FM_CONFIG_OVERRIDE steers the config dir for the in-process parser calls
+  # below; it is local and unexported, so the subprocess entry-point helpers
+  # keep resolving config from their own FM_HOME/config.
+  local FM_CONFIG_OVERRIDE
+
+  # --- Parser matrix: github.com unchanged, configured enterprise host accepted,
+  # unconfigured host refused, GitLab anti-spoof, malformed config fails closed.
+  dir=$(make_case ghe-parser)
+  cfg="$dir/home/config"
+  url="https://$ehost/fid/Revamp/pull/806"
+  printf '%s\n' "$ehost" > "$cfg/github-enterprise-host"
+  FM_CONFIG_OVERRIDE="$cfg"
+
+  fm_pr_url_parse https://github.com/o/r/pull/5 \
+    || fail "github.com URL rejected with an enterprise host configured"
+  [ "$FM_PR_PROVIDER" = github ] && [ "$FM_PR_HOST" = github.com ] \
+    && [ "$FM_PR_PATH" = o/r ] && [ "$FM_PR_OWNER" = o ] && [ "$FM_PR_REPO" = r ] \
+    && [ "$FM_PR_NUMBER" = 5 ] \
+    || fail "github.com identity changed with an enterprise host configured"
+
+  fm_pr_url_parse "$url" || fail "the configured enterprise host URL was rejected"
+  [ "$FM_PR_PROVIDER" = github ] && [ "$FM_PR_HOST" = "$ehost" ] \
+    && [ "$FM_PR_PATH" = fid/Revamp ] && [ "$FM_PR_OWNER" = fid ] \
+    && [ "$FM_PR_REPO" = Revamp ] && [ "$FM_PR_NUMBER" = 806 ] \
+    || fail "the configured enterprise host parsed to the wrong identity"
+
+  ! fm_pr_url_parse https://other.ghe.com/fid/Revamp/pull/806 \
+    || fail "an enterprise host other than the configured one was accepted"
+  ! fm_pr_url_parse "https://$ehost.evil/o/r/pull/1" \
+    || fail "an enterprise look-alike host was accepted"
+
+  # The GitLab pattern refuses the configured enterprise host for the identical
+  # anti-spoofing reason it refuses github.com, but a genuine GitLab host parses.
+  ! fm_pr_url_parse "https://$ehost/g/p/-/merge_requests/1" \
+    || fail "the GitLab pattern accepted the configured enterprise host"
+  fm_pr_url_parse https://gitlab.example/g/p/-/merge_requests/2 \
+    || fail "a genuine GitLab URL was rejected while an enterprise host is configured"
+  [ "$FM_PR_PROVIDER" = gitlab ] || fail "a genuine GitLab URL was mis-tagged"
+
+  # Not configured: the same enterprise URL is refused, github.com still parses.
+  FM_CONFIG_OVERRIDE="$dir/no-config"
+  mkdir -p "$FM_CONFIG_OVERRIDE"
+  ! fm_pr_url_parse "$url" || fail "an enterprise host parsed with no config"
+  fm_pr_url_parse https://github.com/o/r/pull/5 \
+    || fail "github.com rejected with no enterprise host configured"
+
+  # Malformed config fails closed: the validator reports it, the parser does not
+  # widen, and github.com parsing is unaffected.
+  FM_CONFIG_OVERRIDE="$cfg"
+  for bad in 'https://acme.ghe.com/x' 'ACME.ghe.com' 'acme host.example' \
+    'acme.ghe.com/pull' 'http://acme.ghe.com' '*.ghe.com' 'acme..ghe.com' \
+    '-acme.ghe.com' 'acme.ghe.com:443' 'user@acme.ghe.com'; do
+    printf '%s\n' "$bad" > "$cfg/github-enterprise-host"
+    ! fm_pr_github_enterprise_host >/dev/null 2>&1 \
+      || fail "the validator accepted a malformed enterprise host: $bad"
+    ! fm_pr_url_parse "https://$bad/o/r/pull/5" \
+      || fail "a malformed config widened the accepted host set: $bad"
+    fm_pr_url_parse https://github.com/o/r/pull/5 \
+      || fail "a malformed enterprise config broke github.com parsing: $bad"
+  done
+
+  # Empty or comment-only config is not malformed; it means github.com only.
+  printf '\n#just a comment\n' > "$cfg/github-enterprise-host"
+  fm_pr_github_enterprise_host >/dev/null 2>&1 \
+    || fail "an empty enterprise host config was treated as malformed"
+  [ -z "$(fm_pr_github_enterprise_host)" ] \
+    || fail "an empty enterprise config produced a host"
+  ! fm_pr_url_parse "$url" || fail "an empty enterprise config accepted an enterprise URL"
+
+  # Absent config file: github.com only, never an error.
+  rm -f "$cfg/github-enterprise-host"
+  fm_pr_github_enterprise_host >/dev/null 2>&1 \
+    || fail "an absent enterprise config was treated as malformed"
+  ! fm_pr_url_parse "$url" || fail "an absent enterprise config accepted an enterprise URL"
+
+  # --- Entry points end to end: arm, record, host-addressed merge, loud refusal.
+  dir=$(make_case ghe-entry)
+  cfg="$dir/home/config"
+  # Point the in-process re-validation calls below (fm_pr_poll_artifacts_valid)
+  # at this home's config; the subprocess helpers keep using their own FM_HOME.
+  FM_CONFIG_OVERRIDE="$cfg"
+  url="https://$ehost/fid/Revamp/pull/806"
+  write_task_meta "$dir"
+
+  # Not configured: the reproduction command is refused at both entry points.
+  set +e
+  run_check_entry "$dir" task-a "$url" >/dev/null 2> "$dir/stderr"; rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "enterprise arming succeeded with no config"
+  [ "$(cat "$dir/stderr")" = 'error: invalid PR check request' ] \
+    || fail "unconfigured enterprise arming diagnostic was not the invalid-URL message"
+  set +e
+  run_merge_entry "$dir" task-a "$url" >/dev/null 2> "$dir/stderr"; rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "enterprise merge succeeded with no config"
+  [ "$(cat "$dir/stderr")" = 'error: invalid PR merge request' ] \
+    || fail "unconfigured enterprise merge diagnostic was not the invalid-URL message"
+
+  # Configured: arming records the exact enterprise pr= and a byte-static poll
+  # whose sidecar carries the enterprise host as data.
+  printf '%s\n' "$ehost" > "$cfg/github-enterprise-host"
+  run_check_entry "$dir" task-a "$url" >/dev/null 2>/dev/null \
+    || fail "enterprise arming failed with a valid config"
+  grep -qxF "pr=$url" "$dir/home/state/task-a.meta" \
+    || fail "the enterprise pr metadata was not recorded exactly"
+  cmp -s "$POLL" "$dir/home/state/task-a.check.sh" \
+    || fail "the enterprise poll was not byte-for-byte static"
+  fm_pr_poll_artifacts_valid "$dir/home/state" task-a "$POLL" \
+    || fail "the enterprise poll provenance or metadata binding was invalid"
+  sidecar=$(cat "$dir/home/state/task-a.pr-poll")
+  [ "$sidecar" = "github"$'\n'"$url"$'\n'"$ehost"$'\n'"fid/Revamp"$'\n'"806" ] \
+    || fail "the enterprise sidecar bytes were not exact"
+
+  # The merge path host-addresses gh-axi at the enterprise host and derives the
+  # repository from the URL. Record GH_HOST from a local fake for the assertion.
+  cat > "$dir/fakebin/gh-axi" <<'SH'
+#!/usr/bin/env bash
+printf 'GH_HOST=%s %s\n' "${GH_HOST:-<unset>}" "$*" >> "$FM_TEST_GH_AXI_LOG"
+exit "${FM_TEST_GH_AXI_RC:-0}"
+SH
+  chmod +x "$dir/fakebin/gh-axi"
+  : > "$dir/gh-axi.log"
+  run_merge_entry "$dir" task-a "$url" -- --merge >/dev/null 2>/dev/null \
+    || fail "enterprise merge failed with a valid config"
+  grep -qxF "GH_HOST=$ehost pr merge 806 --repo fid/Revamp --merge" "$dir/gh-axi.log" \
+    || fail "the enterprise merge did not host-address gh-axi at the enterprise host"
+
+  # A malformed config is refused loudly at both entry points, distinct from the
+  # invalid-URL message, before any side effect.
+  printf 'http://acme.ghe.com\n' > "$cfg/github-enterprise-host"
+  set +e
+  run_check_entry "$dir" task-a "$url" >/dev/null 2> "$dir/stderr"; rc=$?
+  set -e
+  [ "$rc" -eq 2 ] || fail "a malformed config did not fail the check entry point"
+  [ "$(cat "$dir/stderr")" = 'error: invalid config/github-enterprise-host' ] \
+    || fail "the malformed-config check diagnostic was wrong"
+  set +e
+  run_merge_entry "$dir" task-a "$url" >/dev/null 2> "$dir/stderr"; rc=$?
+  set -e
+  [ "$rc" -eq 2 ] || fail "a malformed config did not fail the merge entry point"
+  [ "$(cat "$dir/stderr")" = 'error: invalid config/github-enterprise-host' ] \
+    || fail "the malformed-config merge diagnostic was wrong"
+
+  # --- Full watcher path: the config-aware snapshot re-validates the enterprise
+  # record and the merged poll retires, exactly as for github.com.
+  dir=$(make_case ghe-watch)
+  cfg="$dir/home/config"
+  FM_CONFIG_OVERRIDE="$cfg"
+  url="https://$ehost/fid/Revamp/pull/806"
+  write_task_meta "$dir"
+  printf '%s\n' "$ehost" > "$cfg/github-enterprise-host"
+  run_check_entry "$dir" task-a "$url" >/dev/null 2>/dev/null \
+    || fail "enterprise arming failed before the watcher run"
+  set +e
+  FM_TEST_GH_STATE=MERGED run_watcher_bounded "$dir/home" "$dir/fakebin" \
+    > "$dir/watch.out" 2> "$dir/watch.err"
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || fail "enterprise merged watcher failed: $(cat "$dir/watch.err")"
+  case "$(cat "$dir/watch.out")" in
+    *check:*task-a.check.sh:*merged) ;;
+    *) fail "the enterprise merged wake was missing" ;;
+  esac
+  assert_poll_absent "$dir/home/state" task-a
+  grep -qxF "pr=$url" "$dir/home/state/task-a.meta" \
+    || fail "enterprise retirement removed canonical metadata"
+  pass "a configured GitHub Enterprise host is parsed, armed, host-addressed, merged, and anti-spoofed"
+}
+
 test_parser_matrix
+test_github_enterprise_host_config
 test_gitlab_merge_watch
 test_merged_poll_retires_once
 test_persistent_secondmate_retirement_is_poll_only

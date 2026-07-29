@@ -95,6 +95,17 @@ The caller-facing label remains `fm-<id>`, but the actual cmux workspace title i
 Test cleanup must use the guarded path in [`docs/cmux-backend.md`](cmux-backend.md#current-operation-and-safety), never enumerate-and-close every workspace.
 `config/backend` is inherited into secondmate homes under the primary-authoritative contract owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md).
 
+## GitHub Enterprise host (config/github-enterprise-host)
+
+The pull request record, merge, and merge-poll paths accept `github.com` on every home.
+A home whose forge is a GitHub Enterprise Server instance sets the local, gitignored `config/github-enterprise-host` file to that one hostname (for example `acme.ghe.com`), read from `FM_CONFIG_OVERRIDE`, else `FM_HOME/config`.
+When it is set, `bin/fm-pr-check.sh`, `bin/fm-pr-merge.sh`, and the generated merge poll additionally accept `https://<host>/<owner>/<repo>/pull/<n>`, tagging it as a GitHub pull request on that host and addressing `gh`/`gh-axi` at it through `GH_HOST` so the pull request is observed and merged on the right forge.
+When it is absent or holds only blank or comment lines, the accepted host set is `github.com` only, byte-for-byte the previous behavior.
+The hostname is validated strictly as a lowercase DNS name with no scheme, userinfo, port, path, wildcard, or whitespace; a malformed value is refused loudly at the arm and merge entry points and never widens the accepted host set, so a typo cannot silently accept a different forge.
+The GitLab merge request pattern refuses the configured enterprise host for the same anti-spoofing reason it refuses `github.com`: a GitHub Enterprise URL must never be armed as a GitLab watch that can never succeed.
+`config/github-enterprise-host` is inherited into secondmate homes under the primary-authoritative contract owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md), so a secondmate on the same forge records and merges pull requests without separate setup.
+`tests/fm-pr-check-security.test.sh` covers parsing, the anti-spoofing refusal, and malformed-config rejection.
+
 ## Away-mode supervisor backend (FM_SUPERVISOR_BACKEND / FM_SUPERVISOR_TARGET)
 
 The `/afk` sub-supervisor injects escalation digests into firstmate's own pane independently of where new task endpoints are spawned.
@@ -283,7 +294,7 @@ When a running home advances and its loaded instruction surface (`AGENTS.md`, `b
 If that send fails, bootstrap keeps an idempotent retry marker and emits `NUDGE_SECONDMATES:` with the failure reason.
 The same bootstrap run emits `SECONDMATE_LIVENESS:` only when a registered secondmate is skipped or its relaunch fails; already-live and successfully relaunched secondmates are handled silently.
 For a mid-session inherited local-material edit where tracked-file sync is not needed, run `bin/fm-config-push.sh`.
-It uses the same live secondmate discovery and propagation helper as bootstrap, prints each live home's `crew-dispatch.json`, `crew-harness`, `backlog-backend`, `backend`, `herdr-presentation-spaces`, and `data/captain-shared.md` result as `pushed`, `unchanged`, `skipped`, or `error`, and exits non-zero for real propagation errors or config-reread send failures.
+It uses the same live secondmate discovery and propagation helper as bootstrap, prints each live home's `crew-dispatch.json`, `crew-harness`, `backlog-backend`, `backend`, `herdr-presentation-spaces`, `github-enterprise-host`, and `data/captain-shared.md` result as `pushed`, `unchanged`, `skipped`, or `error`, and exits non-zero for real propagation errors or config-reread send failures.
 When an allowlisted config item changes for an already-running home, it sends the literal-content reread pointer described in [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md); unchanged allowlisted config sends no pointer unless a previous delivery is pending.
 The locked bootstrap inheritance pass uses the same per-home changed-set and reread path for already-running homes; see `secondmate-provisioning` for the single contract owner.
 That live discovery starts from `state/*.meta` records with `kind=secondmate`; `data/secondmates.md` only backfills `home=` for older or incomplete meta records.

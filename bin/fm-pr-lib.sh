@@ -109,19 +109,15 @@ fm_task_id_creation_valid() {
   [ "${#id}" -le 64 ]
 }
 
-# GitLab serves self-hosted instances, so the host is part of the identity
-# rather than a constant. It is accepted only as a lowercase DNS name with no
-# userinfo, port, or trailing dot, which keeps one canonical spelling per MR.
-# github.com is refused here even though its shape is otherwise valid: it is
-# GitHub's own host and never a GitLab instance, so a URL like
-# https://github.com/o/r/-/merge_requests/1 (a typo'd or spoofed GitHub URL)
-# would otherwise be armed as a GitLab watch that can never succeed.
-fm_pr_gitlab_host_valid() {
+# A hostname accepted only as a lowercase DNS name with no scheme, userinfo,
+# port, path, wildcard, whitespace, or leading/trailing/doubled dot, which keeps
+# one canonical spelling per host. This is the shared shape rule for a
+# self-hosted GitLab instance and a configured GitHub Enterprise Server host.
+fm_pr_dns_host_valid() {
   local host=${1-} label
   local LC_ALL=C
   local -a labels
   [ "${#host}" -ge 1 ] && [ "${#host}" -le 253 ] || return 1
-  [ "$host" != github.com ] || return 1
   case "$host" in
     .*|*.|*..*|*[!a-z0-9.-]*) return 1 ;;
   esac
@@ -132,6 +128,56 @@ fm_pr_gitlab_host_valid() {
       -*|*-) return 1 ;;
     esac
   done
+}
+
+# Resolve the optional configured GitHub Enterprise Server host from the local
+# gitignored config/github-enterprise-host file (a single hostname). The config
+# dir mirrors the fm-harness.sh / fm-backend.sh convention: FM_CONFIG_OVERRIDE,
+# else FM_HOME/config. Absent, empty, or comment-only means no enterprise host,
+# so the accepted host set stays github.com only, byte-for-byte today's
+# behaviour. Prints the validated lowercase host and returns 0 when set; prints
+# nothing and returns 0 when unset; prints nothing and returns non-zero when the
+# file holds a MALFORMED value, so a typo fails closed here (it never widens the
+# accepted host set) and is refused loudly at the arm and merge entry points.
+fm_pr_github_enterprise_host() {
+  local config_dir file line host
+  local LC_ALL=C
+  config_dir=${FM_CONFIG_OVERRIDE:-}
+  [ -n "$config_dir" ] || { [ -n "${FM_HOME:-}" ] && config_dir="$FM_HOME/config"; }
+  [ -n "$config_dir" ] || return 0
+  file="$config_dir/github-enterprise-host"
+  [ -f "$file" ] && [ ! -L "$file" ] || return 0
+  host=
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    # Trim only surrounding whitespace (a normal trailing newline or stray
+    # indentation); any internal whitespace is left for the charset check to
+    # reject, so a value like "acme host.example" is refused, never silently
+    # collapsed into a different accepted host.
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [ -n "$line" ] || continue
+    host=$line
+    break
+  done < "$file"
+  [ -n "$host" ] || return 0
+  fm_pr_dns_host_valid "$host" || return 1
+  printf '%s\n' "$host"
+}
+
+# GitLab serves self-hosted instances, so the host is part of the identity
+# rather than a constant. github.com is refused here even though its shape is
+# otherwise valid: it is GitHub's own host and never a GitLab instance, so a URL
+# like https://github.com/o/r/-/merge_requests/1 (a typo'd or spoofed GitHub
+# URL) would otherwise be armed as a GitLab watch that can never succeed. A
+# configured GitHub Enterprise Server host is refused for the identical reason
+# by fm_pr_url_parse, which knows that host.
+fm_pr_gitlab_host_valid() {
+  local host=${1-}
+  fm_pr_dns_host_valid "$host" || return 1
+  [ "$host" != github.com ] || return 1
 }
 
 # A GitLab project path is group[/subgroup...]/project, so at least two
@@ -156,40 +202,80 @@ fm_pr_gitlab_path_valid() {
   done
 }
 
+# Set the provider-tagged identity for a matched GitHub URL, given the host and
+# the three captured groups (owner, repository, number). The owner and
+# repository rules are the GitHub ones and are identical for github.com and a
+# configured GitHub Enterprise Server host; only the host differs. Returns
+# non-zero without mutating any FM_PR_* field when the owner or repository fails
+# the trailing shape checks the regex cannot express.
+fm_pr_set_github_identity() {
+  local host=$1 raw=$2 owner=$3 repo=$4 number=$5
+  [[ "$owner" != *--* ]] || return 1
+  [ "$repo" != . ] && [ "$repo" != .. ] || return 1
+  FM_PR_PROVIDER=github
+  FM_PR_URL=$raw
+  FM_PR_HOST=$host
+  FM_PR_PATH="$owner/$repo"
+  # FM_PR_OWNER and FM_PR_REPO are consumed by bin/fm-pr-merge.sh, which
+  # addresses GitHub by owner/repository; they read as unused within this file.
+  # shellcheck disable=SC2034
+  FM_PR_OWNER=$owner
+  # shellcheck disable=SC2034
+  FM_PR_REPO=$repo
+  FM_PR_NUMBER=$number
+}
+
 # Parse a canonical PR or MR URL into the provider-tagged identity. Validation
 # is strict and per provider: the GitHub username and repository rules are
 # unchanged, and GitLab gets its own host and namespace rules rather than a
 # loosened GitHub rule.
+#
+# github.com always parses without reading any config. A configured GitHub
+# Enterprise Server host (config/github-enterprise-host) is additionally
+# accepted with the identical owner/repository/number shape and is refused as a
+# GitLab host for the same anti-spoofing reason github.com is. A malformed
+# config value yields no enterprise host here, so it never widens the accepted
+# URL space; it is refused loudly at the arm and merge entry points instead.
 #
 # FM_PR_OWNER and FM_PR_REPO are additionally set for github because
 # bin/fm-pr-merge.sh addresses GitHub by owner/repository. A gitlab URL leaves
 # them empty; teaching the merge path about GitLab is a separate change, and
 # until then it refuses a GitLab URL rather than merging anything.
 fm_pr_url_parse() {
-  local raw=${1-} pattern host path
+  local raw=${1-} pattern host path ehost ehost_re
   local LC_ALL=C
+  local gh_owner='([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9-]{0,37}[A-Za-z0-9])'
+  local gh_repo='([A-Za-z0-9._-]{1,100})'
+  local gh_number='([1-9][0-9]*)'
   FM_PR_PROVIDER=
   FM_PR_URL=
   FM_PR_HOST=
   FM_PR_PATH=
+  # FM_PR_OWNER and FM_PR_REPO are read only by bin/fm-pr-merge.sh, never within
+  # this file, so both the reset here and the set in fm_pr_set_github_identity
+  # carry the SC2034 waiver.
+  # shellcheck disable=SC2034
   FM_PR_OWNER=
+  # shellcheck disable=SC2034
   FM_PR_REPO=
   FM_PR_NUMBER=
-  pattern='^https://github\.com/([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9-]{0,37}[A-Za-z0-9])/([A-Za-z0-9._-]{1,100})/pull/([1-9][0-9]*)$'
+  pattern="^https://github\\.com/$gh_owner/$gh_repo/pull/$gh_number\$"
   if [[ "$raw" =~ $pattern ]]; then
-    [[ "${BASH_REMATCH[1]}" != *--* ]] || return 1
-    [ "${BASH_REMATCH[2]}" != . ] && [ "${BASH_REMATCH[2]}" != .. ] || return 1
-    FM_PR_PROVIDER=github
-    FM_PR_URL=$raw
-    FM_PR_HOST=github.com
-    FM_PR_PATH="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
-    # Consumed by bin/fm-pr-merge.sh, which addresses GitHub by owner/repository.
-    # shellcheck disable=SC2034
-    FM_PR_OWNER=${BASH_REMATCH[1]}
-    # shellcheck disable=SC2034
-    FM_PR_REPO=${BASH_REMATCH[2]}
-    FM_PR_NUMBER=${BASH_REMATCH[3]}
+    fm_pr_set_github_identity github.com "$raw" \
+      "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" || return 1
     return 0
+  fi
+  # A malformed config value fails closed to no enterprise host rather than
+  # widening the accepted URL space.
+  ehost=$(fm_pr_github_enterprise_host) || ehost=
+  if [ -n "$ehost" ]; then
+    ehost_re=${ehost//./\\.}
+    pattern="^https://$ehost_re/$gh_owner/$gh_repo/pull/$gh_number\$"
+    if [[ "$raw" =~ $pattern ]]; then
+      fm_pr_set_github_identity "$ehost" "$raw" \
+        "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" || return 1
+      return 0
+    fi
   fi
   # The path class contains "/" and "-", so this match is greedy to the last
   # "/-/merge_requests/". Any earlier separator therefore lands inside the
@@ -199,6 +285,10 @@ fm_pr_url_parse() {
   host=${BASH_REMATCH[1]}
   path=${BASH_REMATCH[2]}
   fm_pr_gitlab_host_valid "$host" || return 1
+  # Refuse the configured enterprise host as a GitLab host, identical to the
+  # github.com refusal: a GitHub Enterprise URL must never be armed as a GitLab
+  # watch that can never succeed.
+  [ -z "$ehost" ] || [ "$host" != "$ehost" ] || return 1
   fm_pr_gitlab_path_valid "$path" || return 1
   FM_PR_PROVIDER=gitlab
   FM_PR_URL=$raw
