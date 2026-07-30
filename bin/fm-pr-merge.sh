@@ -24,15 +24,25 @@ if [ "$#" -lt 2 ]; then
 fi
 ID=$1
 RAW_URL=$2
+# A malformed config/github-enterprise-host is refused loudly here rather than
+# silently narrowing back to github.com, so a typo cannot masquerade as an
+# invalid merge request or widen the accepted host set.
+if ! fm_pr_github_enterprise_host >/dev/null; then
+  echo "error: invalid config/github-enterprise-host" >&2
+  exit 2
+fi
 # bin/fm-pr-lib.sh parses GitLab merge request URLs so the watcher can follow
 # them, but this path still addresses only GitHub by owner/repository. The
 # provider check holds that refusal exactly as it was until merge parity lands.
+# The host comes from the parsed URL - github.com or a configured GitHub
+# Enterprise Server host - and addresses gh-axi below.
 if ! fm_pr_task_id_valid "$ID" || ! fm_pr_url_parse "$RAW_URL" \
   || [ "$FM_PR_PROVIDER" != github ]; then
   echo "error: invalid PR merge request" >&2
   exit 2
 fi
 URL=$FM_PR_URL
+PR_HOST=$FM_PR_HOST
 PR_OWNER=$FM_PR_OWNER
 PR_REPO=$FM_PR_REPO
 PR_NUMBER=$FM_PR_NUMBER
@@ -81,4 +91,4 @@ if ! caller_has_merge_method "$@"; then
   merge_args=(--squash)
 fi
 
-gh-axi pr merge "$PR_NUMBER" --repo "$PR_OWNER/$PR_REPO" "${merge_args[@]+"${merge_args[@]}"}" "$@"
+GH_HOST="$PR_HOST" gh-axi pr merge "$PR_NUMBER" --repo "$PR_OWNER/$PR_REPO" "${merge_args[@]+"${merge_args[@]}"}" "$@"
