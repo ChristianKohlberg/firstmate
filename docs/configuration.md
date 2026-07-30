@@ -104,6 +104,8 @@ When it is absent or holds only blank or comment lines, the accepted host set is
 The hostname is validated strictly as a lowercase DNS name with no scheme, userinfo, port, path, wildcard, or whitespace; a malformed value is refused loudly at the arm and merge entry points and never widens the accepted host set, so a typo cannot silently accept a different forge.
 The GitLab merge request pattern refuses the configured enterprise host for the same anti-spoofing reason it refuses `github.com`: a GitHub Enterprise URL must never be armed as a GitLab watch that can never succeed.
 `config/github-enterprise-host` is inherited into secondmate homes under the primary-authoritative contract owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md), so a secondmate on the same forge records and merges pull requests without separate setup.
+An already-armed enterprise merge-watch re-derives its identity through the live config on every read, so changing or clearing this file - including a changed primary value propagating into a secondmate home - disarms any in-flight enterprise merge-watch and requires re-arming it by recording the pull request again under the new value.
+A `github.com` watch never reads this file for its identity and is unaffected.
 `tests/fm-pr-check-security.test.sh` covers parsing, the anti-spoofing refusal, and malformed-config rejection.
 
 ## Away-mode supervisor backend (FM_SUPERVISOR_BACKEND / FM_SUPERVISOR_TARGET)

@@ -17,11 +17,22 @@ export LC_ALL
 # stored URL. Kept inline because the published check is a self-contained static
 # program that sources nothing.
 fm_pr_poll_host_shape_valid() {
-  local host_arg=$1
+  local host_arg=$1 rest label
   [ "${#host_arg}" -ge 1 ] && [ "${#host_arg}" -le 253 ] || return 1
   case "$host_arg" in
     .*|*.|*..*|*[!a-z0-9.-]*) return 1 ;;
   esac
+  rest=$host_arg
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *.*) label=${rest%%.*}; rest=${rest#*.} ;;
+      *) label=$rest; rest= ;;
+    esac
+    [ "${#label}" -ge 1 ] && [ "${#label}" -le 63 ] || return 1
+    case "$label" in
+      -*|*-) return 1 ;;
+    esac
+  done
 }
 
 if [ "$#" -eq 6 ] && [ "$1" = --validated ]; then
@@ -61,7 +72,11 @@ esac
 
 # Every component is revalidated here rather than trusted from the sidecar, and
 # the stored URL must then be exactly reconstructible from those components, so
-# a doctored sidecar cannot redirect this poll at another host or project.
+# a doctored sidecar cannot redirect this poll at a project its own stored URL
+# does not name. Neither branch pins the host: this static program cannot read
+# the home's configured GitHub Enterprise host, so github accepts any DNS-shaped
+# host exactly as gitlab always has, and a sidecar whose host and URL lines are
+# rewritten together can still name another host of that shape.
 case "$provider" in
   github)
     # github.com is the default host; any other host is a configured GitHub

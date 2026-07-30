@@ -710,7 +710,7 @@ run_poll() {
 }
 
 test_static_poll_contract() {
-  local dir state out rc
+  local dir state out rc long_label bad_host
   dir=$(make_case poll-contract)
   make_poll_fixture "$dir"
 
@@ -738,6 +738,24 @@ test_static_poll_contract() {
   printf '%s\n%s\n%s\n%s\n%s\n' github https://github.com/o/r/pull/1x github.com o/r 1x > "$dir/home/state/task-a.pr-poll"
   out=$(FM_TEST_GH_STATE=MERGED run_poll "$dir")
   [ -z "$out" ] || fail "static poll emitted with malformed numeric data"
+
+  # A non-github.com host is only ever a configured GitHub Enterprise host, and
+  # the poll's own revalidation refuses every shape bin/fm-pr-lib.sh refuses,
+  # including the per-label rules, even when the sidecar URL agrees with it.
+  long_label=$(printf 'a%.0s' {1..64})
+  for bad_host in -acme.ghe.com acme-.ghe.com acme..ghe.com ACME.ghe.com \
+    "$long_label.ghe.com" 'acme.ghe.com:443'; do
+    ! fm_pr_dns_host_valid "$bad_host" \
+      || fail "the poll host-shape fixture used a host the library accepts: $bad_host"
+    printf '%s\n%s\n%s\n%s\n%s\n' \
+      github "https://$bad_host/o/r/pull/1" "$bad_host" o/r 1 > "$dir/home/state/task-a.pr-poll"
+    out=$(FM_TEST_GH_STATE=MERGED run_poll "$dir")
+    [ -z "$out" ] || fail "static poll emitted for a host the library refuses: $bad_host"
+  done
+  printf '%s\n%s\n%s\n%s\n%s\n' \
+    github https://acme.ghe.com/o/r/pull/1 acme.ghe.com o/r 1 > "$dir/home/state/task-a.pr-poll"
+  out=$(FM_TEST_GH_STATE=MERGED run_poll "$dir")
+  [ "$out" = merged ] || fail "static poll did not follow a valid enterprise host record"
 
   make_poll_fixture "$dir"
   set +e
@@ -3400,6 +3418,22 @@ test_github_enterprise_host_config() {
   [ -z "$(fm_pr_github_enterprise_host)" ] \
     || fail "an empty enterprise config produced a host"
   ! fm_pr_url_parse "$url" || fail "an empty enterprise config accepted an enterprise URL"
+
+  # Leading whitespace never turns a comment or a blank line into the value, and
+  # an indented value is trimmed to exactly that host.
+  printf '   \n\t# indented comment\n  %s  \n' "$ehost" > "$cfg/github-enterprise-host"
+  fm_pr_github_enterprise_host >/dev/null 2>&1 \
+    || fail "an indented comment was treated as a malformed enterprise host"
+  [ "$(fm_pr_github_enterprise_host)" = "$ehost" ] \
+    || fail "an indented comment or blank line was taken as the enterprise host"
+  fm_pr_url_parse "$url" || fail "an indented enterprise host value was not accepted"
+  printf '  \t \n \t# only an indented comment\n' > "$cfg/github-enterprise-host"
+  fm_pr_github_enterprise_host >/dev/null 2>&1 \
+    || fail "an indented comment-only config was treated as malformed"
+  [ -z "$(fm_pr_github_enterprise_host)" ] \
+    || fail "an indented comment-only config produced a host"
+  ! fm_pr_url_parse "$url" \
+    || fail "an indented comment-only config accepted an enterprise URL"
 
   # Absent config file: github.com only, never an error.
   rm -f "$cfg/github-enterprise-host"

@@ -149,16 +149,17 @@ fm_pr_github_enterprise_host() {
   [ -f "$file" ] && [ ! -L "$file" ] || return 0
   host=
   while IFS= read -r line || [ -n "$line" ]; do
+    # Trim only surrounding whitespace (a normal trailing newline or stray
+    # indentation) before the blank-or-comment test, so an indented comment and a
+    # whitespace-only line are skipped exactly like their unindented forms; any
+    # internal whitespace is left for the charset check to reject, so a value
+    # like "acme host.example" is refused, never silently collapsed into a
+    # different accepted host.
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
     case "$line" in
       ''|'#'*) continue ;;
     esac
-    # Trim only surrounding whitespace (a normal trailing newline or stray
-    # indentation); any internal whitespace is left for the charset check to
-    # reject, so a value like "acme host.example" is refused, never silently
-    # collapsed into a different accepted host.
-    line=${line#"${line%%[![:space:]]*}"}
-    line=${line%"${line##*[![:space:]]}"}
-    [ -n "$line" ] || continue
     host=$line
     break
   done < "$file"
