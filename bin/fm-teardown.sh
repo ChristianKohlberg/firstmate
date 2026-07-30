@@ -37,7 +37,9 @@
 # unverifiable endpoint is refused and task state is preserved, as is a marker
 # that is not an exact single `endpoint_retired=1`. This gate is additive - it
 # never relaxes the landed-work checks - and, like them, applies only on the
-# non-force path.
+# non-force path of an ordinary ship or scout teardown; an explicit
+# `kind=secondmate` retirement keeps its own in-flight-crewmate gate below
+# instead.
 # Before destructive cleanup, teardown validates task check artifacts and any
 # matching quarantine entries as ordinary single-link files on the state
 # device. It refuses and preserves task state when that proof fails; otherwise
@@ -158,7 +160,9 @@ MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 # the endpoint before destroying anything: only a confidently gone endpoint
 # (dead|missing) may be retired, while a live, ambiguous, or unverifiable one is
 # refused. Additive to the full landed-work safety checks below, never a
-# replacement, and skipped by --force just like those checks.
+# replacement, and skipped by --force just like those checks. An explicit
+# `kind=secondmate` retirement is out of scope here: a secondmate home is retired
+# through its own in-flight-crewmate gate, not through a task endpoint claim.
 #
 # The gate is deliberately fail-closed in both directions. A present
 # `endpoint_retired` key with any value other than a single exact `1` is an
