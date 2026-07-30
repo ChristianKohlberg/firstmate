@@ -8,9 +8,11 @@
 # arbitrarily nested group/subgroup/project namespace on GitLab. A GitLab
 # project can sit at any depth, so no owner/repository pair can address one and
 # the sidecar carries the whole path instead. GitLab also runs on self-hosted
-# instances, so the host is part of that identity rather than a constant. Every
-# consumer re-derives the identity from the stored URL and refuses any record
-# whose parts do not reconstruct that exact URL.
+# instances, and a GitHub pull request can live on a configured GitHub
+# Enterprise Server host, so the host is part of that identity rather than a
+# constant for either provider. Every consumer re-derives the identity from the
+# stored URL and refuses any record whose parts do not reconstruct that exact
+# URL.
 #
 # A validated exact merged result is retired through a private receipt only
 # after its durable wake is appended.
