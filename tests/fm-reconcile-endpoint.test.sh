@@ -10,6 +10,10 @@
 # record is still restored to its canonical shape - so ordinary teardown can clean
 # it up - but ends with no endpoint_retired line at all, including a hand-written
 # one, since a flag teardown could never verify would strand the record for good.
+#
+# Either way one run leaves the marker in exactly the shape teardown's gate accepts
+# (a single `endpoint_retired=1`, or none), so the rewrite teardown's refusal points
+# an operator at repairs a duplicated or non-1 hand-edited marker.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -276,6 +280,66 @@ test_canonical_verified_backend_keeps_retired_marker() {
   pass "reconcile: a verified backend keeps its endpoint_retired marker untouched"
 }
 
+# teardown refuses a marker that is not an exact single `endpoint_retired=1` and
+# tells the operator to rewrite the record with this script, so that rewrite has to
+# actually repair it. A hand-written value on a verifiable backend normalizes to
+# the accepted shape rather than being reported as already fine.
+test_verified_backend_normalizes_malformed_marker() {
+  local home state id=t3 out second
+  home=$(make_home tmux-malformed-marker)
+  state="$home/state"
+  fm_write_meta "$state/$id.meta" \
+    "window=firstmate:fm-$id" \
+    "endpoint_task_id=$id" \
+    "endpoint_retired=yes" \
+    "worktree=/tmp/none" "project=/tmp/none" "kind=ship" "mode=no-mistakes"
+
+  out=$(run_reconcile "$home" "$id") || fail "malformed-marker reconcile exited nonzero: $out"
+  assert_contains "$out" "RECONCILED $id" "a malformed marker should be reported as repaired"
+  assert_grep "endpoint_retired=1" "$state/$id.meta" "marker not normalized to endpoint_retired=1"
+  assert_no_grep "endpoint_retired=yes" "$state/$id.meta" "the hand-written value survived"
+  [ "$(grep -c '^endpoint_retired=' "$state/$id.meta")" = 1 ] \
+    || fail "expected exactly one endpoint_retired line"
+  fm_backend_validate_task_endpoint "$state/$id.meta" "$id" \
+    || fail "normalized record does not pass fm_backend_validate_task_endpoint"
+
+  second=$(run_reconcile "$home" "$id") || fail "second run exited nonzero: $second"
+  assert_contains "$second" "OK $id: already canonical" "the repaired record should settle to a no-op OK"
+  pass "reconcile: a malformed marker on a verifiable backend normalizes to a single endpoint_retired=1"
+}
+
+# Teardown also refuses a duplicated marker on its count check, so neither rewrite
+# path may leave more than one line behind - whatever the input carried.
+test_duplicate_markers_collapse_to_one() {
+  local home state id=dup out canon=dupcanon
+  home=$(make_home duplicate-markers)
+  state="$home/state"
+  # Migration path: a former_window record whose marker is duplicated.
+  fm_write_meta "$state/$id.meta" \
+    "former_window=firstmate:fm-$id" \
+    "endpoint_retired=1" \
+    "endpoint_retired=1" \
+    "worktree=/tmp/none" "project=/tmp/none" "kind=ship" "mode=no-mistakes"
+  # Already-canonical path: same duplication, nothing to migrate.
+  fm_write_meta "$state/$canon.meta" \
+    "window=firstmate:fm-$canon" \
+    "endpoint_task_id=$canon" \
+    "endpoint_retired=yes" \
+    "endpoint_retired=1" \
+    "worktree=/tmp/none" "project=/tmp/none" "kind=ship" "mode=no-mistakes"
+
+  out=$(run_reconcile "$home" "$id" "$canon") || fail "duplicate-marker reconcile exited nonzero: $out"
+  [ "$(grep -c '^endpoint_retired=' "$state/$id.meta")" = 1 ] \
+    || fail "migration path left $(grep -c '^endpoint_retired=' "$state/$id.meta") endpoint_retired lines"
+  [ "$(grep -c '^endpoint_retired=' "$state/$canon.meta")" = 1 ] \
+    || fail "canonical path left $(grep -c '^endpoint_retired=' "$state/$canon.meta") endpoint_retired lines"
+  assert_grep "endpoint_retired=1" "$state/$id.meta" "collapsed marker is not endpoint_retired=1"
+  assert_grep "endpoint_retired=1" "$state/$canon.meta" "collapsed marker is not endpoint_retired=1"
+  fm_backend_validate_task_endpoint "$state/$id.meta" "$id" || fail "migrated record does not validate"
+  fm_backend_validate_task_endpoint "$state/$canon.meta" "$canon" || fail "repaired record does not validate"
+  pass "reconcile: duplicated endpoint_retired lines collapse to exactly one on both rewrite paths"
+}
+
 # The usage header promises a non-zero exit when a NAMED record could not be
 # reconciled or validated; a caller chaining `reconcile && teardown` depends on it.
 test_named_unreconcilable_record_exits_nonzero() {
@@ -334,5 +398,7 @@ test_unverified_backend_gets_no_retired_marker
 test_unverified_backend_strips_preexisting_retired_marker
 test_canonical_unverified_backend_drops_retired_marker
 test_canonical_verified_backend_keeps_retired_marker
+test_verified_backend_normalizes_malformed_marker
+test_duplicate_markers_collapse_to_one
 test_named_unreconcilable_record_exits_nonzero
 test_endpoint_task_id_mismatch_is_preserved

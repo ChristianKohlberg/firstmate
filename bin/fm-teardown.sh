@@ -175,7 +175,7 @@ if [ "$FORCE" != "--force" ] && [ "$KIND" != secondmate ] && [ "$RETIRED_KEY_COU
   RETIRED_FLAG=$(fm_meta_get "$META" endpoint_retired)
   if [ "$RETIRED_KEY_COUNT" -ne 1 ] || [ "$RETIRED_FLAG" != 1 ]; then
     echo "REFUSED: task $ID carries an unrecognized endpoint_retired marker ('$RETIRED_FLAG', $RETIRED_KEY_COUNT occurrence(s)); only an exact single endpoint_retired=1 is a supported retirement claim; preserving task state." >&2
-    echo "Rewrite the record through bin/fm-reconcile-endpoint.sh instead of hand-editing the marker." >&2
+    echo "Run 'bin/fm-reconcile-endpoint.sh $ID' to normalize the marker instead of hand-editing it, then retry." >&2
     exit 1
   fi
   RETIRED_STATE=$(fm_backend_agent_state "$BACKEND" "$T" 2>/dev/null || echo unreadable)

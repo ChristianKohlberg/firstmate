@@ -42,11 +42,15 @@
 # inconsistent with the record's backend fields is preserved and reported rather
 # than trusted.
 #
-# Idempotent and safe to re-run: a record already carrying a valid `window=` is
-# left unchanged - the one exception being an already-canonical record on an
-# unverifiable backend carrying a hand-written `endpoint_retired`, whose marker is
-# dropped for the same reason it is never written there - and a stray
-# `former_window=` whose value matches an existing `window=` is dropped.
+# One run leaves the marker in exactly the shape bin/fm-teardown.sh's gate
+# accepts: either a single `endpoint_retired=1` (a verifiable backend flagged
+# retired) or no `endpoint_retired` line at all - never duplicated, never a value
+# other than 1. That holds for an already-canonical record too, so the rewrite
+# teardown's refusal tells an operator to run is always the repair it promises.
+#
+# Idempotent and safe to re-run: a record already carrying a valid `window=` and a
+# marker in that accepted shape is left unchanged; a stray `former_window=` whose
+# value matches an existing `window=` is dropped.
 #
 # Usage: fm-reconcile-endpoint.sh [<task-id> ...]
 #   With no arguments, scans every state/<id>.meta record in this home.
@@ -93,23 +97,30 @@ preserve_mode() {  # <src> <dst>
   esac
 }
 
+# Whether <meta>'s endpoint_retired marker already has the exact shape
+# bin/fm-teardown.sh's gate accepts: no marker line at all when <want> is 0, or
+# exactly one `endpoint_retired=1` when it is 1. Every other count or value
+# refuses there, so reconcile normalizes rather than calling the record settled.
+marker_normalized() {  # <meta> <want:0|1>
+  local meta=$1 want=$2
+  [ "$(meta_key_count "$meta" endpoint_retired)" -eq "$want" ] || return 1
+  [ "$want" -eq 0 ] || [ "$(fm_meta_get "$meta" endpoint_retired)" = 1 ]
+}
+
 # Emit the proposed reconciled record to stdout. Restores window= from the
 # former_window value (unless a window= line is already present, in which case the
-# stray former_window is dropped), guarantees endpoint_task_id=<id>, and - when
-# <retire> is 1 - guarantees a single endpoint_retired=1 flag. With <retire> 0 the
-# record is left with NO endpoint_retired line at all: any pre-existing one (a
-# hand-edit, since no script writes it for such a backend) is dropped, because a
-# marker teardown can never clear would strand the record on the supported path.
-proposed_record() {  # <meta> <id> <window-value> <window-present:0|1> <retire:0|1>
-  local meta=$1 id=$2 win=$3 win_present=$4 retire=$5 line have_flag=0 have_binding=0
+# stray former_window is dropped), guarantees endpoint_task_id=<id>, and emits NO
+# endpoint_retired line: however many the input carried, in whatever shape, they
+# are all dropped here so the single caller that appends the normalized marker is
+# the only thing that can put one in the record.
+proposed_record() {  # <meta> <id> <window-value> <window-present:0|1>
+  local meta=$1 id=$2 win=$3 win_present=$4 line have_binding=0
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       former_window=*)
         [ "$win_present" -eq 1 ] || printf 'window=%s\n' "$win"
         ;;
       endpoint_retired=*)
-        have_flag=1
-        [ "$retire" -eq 0 ] || printf 'endpoint_retired=1\n'
         ;;
       endpoint_task_id=*)
         have_binding=1
@@ -121,20 +132,26 @@ proposed_record() {  # <meta> <id> <window-value> <window-present:0|1> <retire:0
     esac
   done < "$meta"
   [ "$have_binding" -eq 1 ] || printf 'endpoint_task_id=%s\n' "$id"
-  [ "$have_flag" -eq 1 ] || [ "$retire" -eq 0 ] || printf 'endpoint_retired=1\n'
 }
 
-# An already-canonical record still needs one check before it can be called done:
-# an endpoint_retired line on a backend fm_backend_agent_state cannot classify is
-# a hand-edit teardown's gate would refuse forever, and no other script ever
-# clears it. Drop it - alone, leaving the validated endpoint untouched - so the
-# task stays cleanable through ordinary teardown and its full landed-work checks.
+# An already-canonical record still needs its marker checked before it can be
+# called done. Two hand-edits reach teardown's gate and are refused there forever
+# unless this script repairs them, because nothing else ever rewrites the key:
+# a marker on a backend fm_backend_agent_state cannot classify (dropped, so the
+# task stays cleanable through ordinary teardown and its full landed-work checks),
+# and a duplicated or non-1 marker on a backend it can (normalized to a single
+# endpoint_retired=1 - the record was flagged retired, and teardown still verifies
+# liveness before destroying anything). The validated endpoint is left untouched.
 # Prints this record's outcome line.
 settle_canonical_record() {  # <meta> <id>
-  local meta=$1 id=$2 backend tmp
+  local meta=$1 id=$2 backend want tmp note
   backend=$(fm_backend_of_meta "$meta")
-  if fm_backend_agent_state_verifiable "$backend" \
-    || [ "$(meta_key_count "$meta" endpoint_retired)" -eq 0 ]; then
+  want=0
+  if [ "$(meta_key_count "$meta" endpoint_retired)" -ge 1 ] \
+    && fm_backend_agent_state_verifiable "$backend"; then
+    want=1
+  fi
+  if marker_normalized "$meta" "$want"; then
     printf 'OK %s: already canonical\n' "$id"
     return 0
   fi
@@ -143,14 +160,20 @@ settle_canonical_record() {  # <meta> <id>
     return 1
   }
   grep -v '^endpoint_retired=' "$meta" > "$tmp" || true
+  if [ "$want" -eq 1 ]; then
+    printf 'endpoint_retired=1\n' >> "$tmp"
+    note='normalized a malformed or duplicated endpoint_retired marker to a single endpoint_retired=1'
+  else
+    note="dropped an endpoint_retired marker teardown cannot verify ($backend)"
+  fi
   if ! fm_backend_validate_task_endpoint "$tmp" "$id" >/dev/null 2>&1; then
     rm -f "$tmp"
-    printf 'SKIP %s: dropping the unverifiable endpoint_retired marker would not leave a valid record; leaving for manual review\n' "$id"
+    printf 'SKIP %s: repairing the endpoint_retired marker would not leave a valid record; leaving for manual review\n' "$id"
     return 1
   fi
   preserve_mode "$meta" "$tmp"
   mv "$tmp" "$meta"
-  printf 'RECONCILED %s: dropped an endpoint_retired marker teardown cannot verify (%s); the record is cleanable through ordinary teardown\n' "$id" "$backend"
+  printf 'RECONCILED %s: %s; teardown accepts this marker shape\n' "$id" "$note"
 }
 
 reconcile_one() {  # <meta> <id> <named:0|1>
@@ -209,13 +232,14 @@ reconcile_one() {  # <meta> <id> <named:0|1>
     return 1
   }
   # The marker is only carried by a backend teardown can later verify, so resolve
-  # the backend from the proposed record before deciding to write it.
-  # fm_backend_agent_state_verifiable (bin/fm-backend.sh) owns that set.
-  proposed_record "$meta" "$id" "$fw" "$win_present" 0 > "$tmp"
+  # the backend from the proposed record before appending it.
+  # fm_backend_agent_state_verifiable (bin/fm-backend.sh) owns that set. The
+  # proposed record carries no marker of its own, so this appends at most one.
+  proposed_record "$meta" "$id" "$fw" "$win_present" > "$tmp"
   backend=$(fm_backend_of_meta "$tmp")
   if fm_backend_agent_state_verifiable "$backend"; then
+    printf 'endpoint_retired=1\n' >> "$tmp"
     note=', endpoint_retired=1'
-    proposed_record "$meta" "$id" "$fw" "$win_present" 1 > "$tmp"
   else
     note="; no endpoint_retired marker (teardown cannot verify $backend endpoint liveness)"
   fi
