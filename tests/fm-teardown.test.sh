@@ -7,7 +7,7 @@
 # and GitHub reports a PR head that contains the current local work, or its content
 # is already in the up-to-date default branch.
 #
-# Covers three fixes:
+# Covers four fixes:
 #   - local-only fork-remote: a fork IS a remote, so fork-pushed upstream-
 #     contribution PRs are teardown-eligible (the pre-fix code false-refused them).
 #   - squash-merge-then-delete-branch: the branch's own commits live nowhere on a
@@ -19,6 +19,10 @@
 #     git index.lock that blocks teardown. The return path retries on the lock
 #     error signature (even if the lock self-clears mid-check), then only removes a
 #     provably stale lock before re-running safety checks.
+#   - retired-endpoint teardown: a record flagged `endpoint_retired=1` (written by
+#     bin/fm-reconcile-endpoint.sh) claims its runtime endpoint is gone. Teardown
+#     verifies that claim against the live backend inventory instead of trusting
+#     it, and the gate is additive: it never relaxes the landed-work checks.
 #
 # Matrix:
 #   (a) local-only + HEAD on a fork remote-tracking branch     -> ALLOW  (fork fix)
@@ -49,6 +53,13 @@
 #   (w) index.lock mtime read failure                         -> lock kept, REFUSE
 #   (x) transient lock cleared after first failed return      -> retry ALLOW
 #   (y) persistent lock (never clears, not provably stale)    -> REFUSE loudly
+#
+# Also covers the retired-endpoint gate (endpoint_retired=1 is a claim to verify
+# against fm_backend_agent_state, never a trusted assertion of death):
+#   (z)  retired + endpoint gone from the inventory + landed  -> ALLOW  (supported retirement)
+#   (aa) retired + endpoint gone + genuinely unlanded work    -> REFUSE (landed-work check intact)
+#   (ab) retired + a live agent still on the endpoint         -> REFUSE (inventory beats the claim)
+#   (ac) unrecognized endpoint_retired value (not exactly 1)  -> REFUSE (fail-closed marker)
 set -u
 
 # shellcheck source=tests/lib.sh disable=SC1091
@@ -601,6 +612,29 @@ test_endpoint_retired_but_live_agent_refuses() {
   assert_present "$case_dir/state/task-x1.meta" "retired-live-agent: meta destroyed while an agent was live"
   assert_present "$case_dir/wt" "retired-live-agent: worktree destroyed while an agent was live"
   pass "endpoint-retired record with a live agent is refused, never silently destroyed"
+}
+
+# A hand-written marker variant (`endpoint_retired=yes`) is not the supported
+# claim. It must refuse rather than silently disable the liveness verification -
+# the whole point of the flag is that a script owns it.
+test_endpoint_retired_unrecognized_value_refuses() {
+  local case_dir rc
+  case_dir=$(make_case retired-odd-value)
+  write_meta "$case_dir" no-mistakes ship
+  printf '%s\n' 'endpoint_retired=yes' >> "$case_dir/state/task-x1.meta"
+  wt_commit "$case_dir" "shippable work"
+  land_on_origin_remote "$case_dir"
+
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 1 "$rc" "retired-odd-value: teardown should refuse an unrecognized marker"
+  grep -Fq "unrecognized endpoint_retired marker" "$case_dir/stderr" \
+    || fail "retired-odd-value: refusal was not the marker check: $(cat "$case_dir/stderr")"
+  assert_present "$case_dir/state/task-x1.meta" "retired-odd-value: meta destroyed on an unrecognized marker"
+  pass "unrecognized endpoint_retired value refuses instead of silently skipping the liveness gate"
 }
 
 test_local_only_fork_remote_allows() {
@@ -1486,6 +1520,7 @@ test_local_only_fork_remote_allows
 test_endpoint_retired_gone_and_landed_allows
 test_endpoint_retired_gone_but_unlanded_refuses
 test_endpoint_retired_but_live_agent_refuses
+test_endpoint_retired_unrecognized_value_refuses
 test_teardown_prompts_tasks_axi_done_when_compatible
 test_teardown_manual_backend_prompts_hand_edit_even_when_tasks_axi_present
 test_local_only_truly_unpushed_refuses

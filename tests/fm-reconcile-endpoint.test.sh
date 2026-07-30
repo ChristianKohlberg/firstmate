@@ -3,6 +3,12 @@
 # `former_window=` convention into the supported canonical shape (restored
 # window= + endpoint_task_id=<id> + endpoint_retired=1), without probing any
 # backend, and idempotently.
+#
+# The endpoint_retired=1 marker is backend-gated: it is written only for tmux and
+# herdr, the backends fm_backend_agent_state can classify and teardown's
+# retirement gate can therefore clear. A zellij/orca/cmux record is still restored
+# to its canonical shape - so ordinary teardown can clean it up - but gets no
+# marker, since a flag teardown could never verify would strand the record.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -36,6 +42,8 @@ write_herdr_former_window() {  # <state-dir> <id> <session> <pane>
     "herdr_tab_id=${pane%%:*}:t${pane##*:p}" "herdr_pane_id=$pane"
 }
 
+# Verified backend (herdr has a recovery classifier): the marker IS written, so
+# teardown's retirement gate can later clear this record.
 test_herdr_former_window_reconciles_to_valid_canonical() {
   local home state id=rvp-x out
   home=$(make_home herdr-basic)
@@ -155,6 +163,69 @@ test_stray_matching_former_window_is_dropped() {
   pass "reconcile: a stray former_window matching window= is dropped, leaving one valid window="
 }
 
+# Unverified backend (fm_backend_agent_state has no zellij classifier and always
+# answers `unverified`): the canonical shape is restored so ordinary teardown can
+# clean the record up, but no endpoint_retired marker is written - one would make
+# teardown's gate refuse forever, stranding the record.
+test_unverified_backend_gets_no_retired_marker() {
+  local home state id=zj out second
+  home=$(make_home zellij-unverified)
+  state="$home/state"
+  fm_write_meta "$state/$id.meta" \
+    "former_window=zsession:3" \
+    "worktree=/tmp/none" "project=/tmp/none" \
+    "harness=claude" "kind=ship" "mode=no-mistakes" "backend=zellij" \
+    "zellij_session=zsession" "zellij_tab_id=2" "zellij_pane_id=3"
+
+  out=$(run_reconcile "$home" "$id") || fail "zellij reconcile exited nonzero: $out"
+  assert_contains "$out" "RECONCILED $id" "expected a RECONCILED line"
+  assert_contains "$out" "no endpoint_retired marker" "RECONCILED line should say the marker was withheld"
+
+  assert_grep "window=zsession:3" "$state/$id.meta" "canonical window= not restored"
+  assert_grep "endpoint_task_id=$id" "$state/$id.meta" "endpoint_task_id binding not restored"
+  assert_no_grep "former_window=" "$state/$id.meta" "stray former_window= remained"
+  assert_no_grep "endpoint_retired" "$state/$id.meta" "endpoint_retired must not be written for an unverifiable backend"
+
+  # Still cleanable through the ordinary path: the strict cleanup validator passes.
+  fm_backend_validate_task_endpoint "$state/$id.meta" "$id" \
+    || fail "reconciled zellij record does not pass fm_backend_validate_task_endpoint"
+  [ "$FM_BACKEND_VALIDATED_TARGET" = "zsession:3" ] \
+    || fail "validated target wrong: $FM_BACKEND_VALIDATED_TARGET"
+
+  second=$(run_reconcile "$home" "$id") || fail "second zellij reconcile exited nonzero: $second"
+  assert_contains "$second" "OK $id: already canonical" "re-run should be a no-op OK"
+  assert_no_grep "endpoint_retired" "$state/$id.meta" "re-running must not add a marker for an unverifiable backend"
+  pass "reconcile: an unverifiable backend is restored to canonical shape without an un-clearable retired marker"
+}
+
+# The usage header promises a non-zero exit when a NAMED record could not be
+# reconciled or validated; a caller chaining `reconcile && teardown` depends on it.
+test_named_unreconcilable_record_exits_nonzero() {
+  local home state id=nofw out rc
+  home=$(make_home named-no-former-window)
+  state="$home/state"
+  # No former_window= to reconcile, and not a valid canonical endpoint either
+  # (window= is absent entirely).
+  fm_write_meta "$state/$id.meta" \
+    "worktree=/tmp/none" "project=/tmp/none" "kind=ship" "mode=no-mistakes"
+
+  set +e
+  out=$(run_reconcile "$home" "$id")
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "naming an unreconcilable, non-validating record exited 0: $out"
+  assert_contains "$out" "SKIP $id" "expected a SKIP line for the named record"
+
+  # The same record under a scan is not this migration's business: it must not
+  # fail the run.
+  set +e
+  out=$(run_reconcile "$home")
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || fail "a scan failed on an unrelated record with no former_window=: $out"
+  pass "reconcile: a named record that neither reconciles nor validates exits non-zero; a scan does not"
+}
+
 test_endpoint_task_id_mismatch_is_preserved() {
   local home state id=mism out rc before
   home=$(make_home mismatch)
@@ -181,4 +252,6 @@ test_tmux_former_window_reconciles
 test_inconsistent_former_window_is_preserved
 test_conflicting_window_and_former_window_is_preserved
 test_stray_matching_former_window_is_dropped
+test_unverified_backend_gets_no_retired_marker
+test_named_unreconcilable_record_exits_nonzero
 test_endpoint_task_id_mismatch_is_preserved

@@ -34,9 +34,10 @@
 # runtime endpoint was retired. That claim is NOT trusted: before any destruction
 # teardown confirms from the live backend inventory (fm_backend_agent_state) that
 # the endpoint is confidently gone (dead|missing); a still-live, ambiguous, or
-# unverifiable endpoint is refused and task state is preserved. This gate is
-# additive - it never relaxes the landed-work checks - and, like them, applies
-# only on the non-force path.
+# unverifiable endpoint is refused and task state is preserved, as is a marker
+# that is not an exact single `endpoint_retired=1`. This gate is additive - it
+# never relaxes the landed-work checks - and, like them, applies only on the
+# non-force path.
 # Before destructive cleanup, teardown validates task check artifacts and any
 # matching quarantine entries as ordinary single-link files on the state
 # device. It refuses and preserves task state when that proof fails; otherwise
@@ -158,8 +159,25 @@ MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 # (dead|missing) may be retired, while a live, ambiguous, or unverifiable one is
 # refused. Additive to the full landed-work safety checks below, never a
 # replacement, and skipped by --force just like those checks.
-if [ "$FORCE" != "--force" ] && [ "$KIND" != secondmate ] \
-  && [ "$(fm_meta_get "$META" endpoint_retired)" = 1 ]; then
+#
+# The gate is deliberately fail-closed in both directions. A present
+# `endpoint_retired` key with any value other than a single exact `1` is an
+# unrecognized marker, not a licence to skip verification, so it refuses like
+# every other missing, empty, duplicate, or malformed endpoint field. And the
+# probe is passive: it reads the inventory as it stands and never starts a
+# backend server to make the answer legible. An endpoint the classifier cannot
+# read - including a herdr session whose server is not running, which it reports
+# as `unreadable` - therefore refuses, because this gate authorizes destruction;
+# the recovery is to start the server and retry, not to widen the gate.
+RETIRED_KEY_COUNT=$(grep -c '^endpoint_retired=' "$META" 2>/dev/null || true)
+case "$RETIRED_KEY_COUNT" in ''|*[!0-9]*) RETIRED_KEY_COUNT=0 ;; esac
+if [ "$FORCE" != "--force" ] && [ "$KIND" != secondmate ] && [ "$RETIRED_KEY_COUNT" -ge 1 ]; then
+  RETIRED_FLAG=$(fm_meta_get "$META" endpoint_retired)
+  if [ "$RETIRED_KEY_COUNT" -ne 1 ] || [ "$RETIRED_FLAG" != 1 ]; then
+    echo "REFUSED: task $ID carries an unrecognized endpoint_retired marker ('$RETIRED_FLAG', $RETIRED_KEY_COUNT occurrence(s)); only an exact single endpoint_retired=1 is a supported retirement claim; preserving task state." >&2
+    echo "Rewrite the record through bin/fm-reconcile-endpoint.sh instead of hand-editing the marker." >&2
+    exit 1
+  fi
   RETIRED_STATE=$(fm_backend_agent_state "$BACKEND" "$T" 2>/dev/null || echo unreadable)
   case "$RETIRED_STATE" in
     dead|missing) : ;;

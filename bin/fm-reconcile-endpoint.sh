@@ -16,13 +16,22 @@
 #     renamed to `former_window=`);
 #   - restores `endpoint_task_id=<id>` when absent (the id is the metadata
 #     filename stem, so this binding is not a guess); and
-#   - appends the first-class flag `endpoint_retired=1`.
+#   - appends the first-class flag `endpoint_retired=1`, but only for a backend
+#     whose liveness fm_backend_agent_state can actually verify.
 #
 # `endpoint_retired=1` is a script-owned marker meaning "this endpoint was flagged
 # as retired; teardown MUST confirm from the live backend inventory that no agent
 # still owns it before retiring the task." It is a claim to verify, never a
 # trusted assertion of death - bin/fm-teardown.sh owns that verification and
 # refuses to destroy a flagged task whose endpoint is still live or unverifiable.
+#
+# That verification is why the marker is backend-gated. fm_backend_agent_state
+# has a recovery classifier only for tmux and herdr; for zellij, orca, and cmux
+# it always answers `unverified`, which teardown's gate can never accept. Writing
+# the marker there would make the record permanently un-cleanable through any
+# supported path - the exact failure this migration exists to remove. So those
+# backends get the canonical `window=` and `endpoint_task_id=` restored (which is
+# all ordinary teardown needs) and no marker.
 #
 # The rewrite is representation-only: it never probes a backend, kills anything,
 # or removes work. A record is only rewritten when its proposed canonical form
@@ -37,7 +46,10 @@
 # Usage: fm-reconcile-endpoint.sh [<task-id> ...]
 #   With no arguments, scans every state/<id>.meta record in this home.
 #   Prints one RECONCILED / OK / SKIP line per record and exits non-zero if any
-#   named or scanned record could not be reconciled or validated.
+#   explicitly named record could not be reconciled or validated, or if any
+#   scanned record carrying a `former_window=` could not be reconciled. A scanned
+#   record with no `former_window=` is not this migration's business and never
+#   fails the run.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -65,12 +77,27 @@ meta_key_count() {  # <meta> <key>
   printf '%s' "$n"
 }
 
+# Whether teardown's retired-endpoint gate can ever clear a record on <backend>.
+# Mirrors the dispatch in fm_backend_agent_state (bin/fm-backend.sh), which has a
+# recovery classifier only for tmux and herdr and answers `unverified` otherwise.
+# Only these backends may carry endpoint_retired=1: teardown refuses to destroy a
+# flagged record whose liveness it cannot confirm, so flagging a backend it can
+# never classify would strand the record for good.
+backend_liveness_verifiable() {  # <backend>
+  case "${1-}" in
+    tmux|herdr) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Emit the proposed reconciled record to stdout. Restores window= from the
 # former_window value (unless a window= line is already present, in which case the
-# stray former_window is dropped), guarantees endpoint_task_id=<id>, and guarantees
-# a single endpoint_retired=1 flag.
-proposed_record() {  # <meta> <id> <window-value> <window-present:0|1>
-  local meta=$1 id=$2 win=$3 win_present=$4 line have_flag=0 have_binding=0
+# stray former_window is dropped), guarantees endpoint_task_id=<id>, and - when
+# <retire> is 1 - guarantees a single endpoint_retired=1 flag. With <retire> 0 no
+# marker is added and any pre-existing endpoint_retired line passes through
+# untouched, so this migration never invents an un-clearable claim.
+proposed_record() {  # <meta> <id> <window-value> <window-present:0|1> <retire:0|1>
+  local meta=$1 id=$2 win=$3 win_present=$4 retire=$5 line have_flag=0 have_binding=0
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       former_window=*)
@@ -78,7 +105,11 @@ proposed_record() {  # <meta> <id> <window-value> <window-present:0|1>
         ;;
       endpoint_retired=*)
         have_flag=1
-        printf 'endpoint_retired=1\n'
+        if [ "$retire" -eq 1 ]; then
+          printf 'endpoint_retired=1\n'
+        else
+          printf '%s\n' "$line"
+        fi
         ;;
       endpoint_task_id=*)
         have_binding=1
@@ -90,11 +121,12 @@ proposed_record() {  # <meta> <id> <window-value> <window-present:0|1>
     esac
   done < "$meta"
   [ "$have_binding" -eq 1 ] || printf 'endpoint_task_id=%s\n' "$id"
-  [ "$have_flag" -eq 1 ] || printf 'endpoint_retired=1\n'
+  [ "$have_flag" -eq 1 ] || [ "$retire" -eq 0 ] || printf 'endpoint_retired=1\n'
 }
 
-reconcile_one() {  # <meta> <id>
-  local meta=$1 id=$2 fw_count win_count bind_count fw win binding win_present tmp
+reconcile_one() {  # <meta> <id> <named:0|1>
+  local meta=$1 id=$2 named=$3 fw_count win_count bind_count fw win binding win_present tmp
+  local backend mode note
   fw_count=$(meta_key_count "$meta" former_window)
   win_count=$(meta_key_count "$meta" window)
   bind_count=$(meta_key_count "$meta" endpoint_task_id)
@@ -104,7 +136,13 @@ reconcile_one() {  # <meta> <id>
       printf 'OK %s: already canonical\n' "$id"
       return 0
     fi
-    printf 'SKIP %s: no former_window= to reconcile\n' "$id"
+    # Nothing to reconcile and not a valid canonical endpoint either. A scan is
+    # not this record's business, but a caller who named it asked a question that
+    # was answered "no", and chaining on a false success would be worse.
+    printf 'SKIP %s: no former_window= to reconcile and the record is not a valid canonical endpoint\n' "$id"
+    if [ "$named" -eq 1 ]; then
+      return 1
+    fi
     return 0
   fi
 
@@ -141,16 +179,30 @@ reconcile_one() {  # <meta> <id>
     printf 'SKIP %s: could not create a temporary file for the rewrite\n' "$id"
     return 1
   }
-  proposed_record "$meta" "$id" "$fw" "$win_present" > "$tmp"
+  # The marker is only written for a backend teardown can later verify, so
+  # resolve the backend from the proposed record before deciding to write it.
+  proposed_record "$meta" "$id" "$fw" "$win_present" 0 > "$tmp"
+  backend=$(fm_backend_of_meta "$tmp")
+  if backend_liveness_verifiable "$backend"; then
+    note=', endpoint_retired=1'
+    proposed_record "$meta" "$id" "$fw" "$win_present" 1 > "$tmp"
+  else
+    note="; no endpoint_retired marker (teardown cannot verify $backend endpoint liveness)"
+  fi
   if ! fm_backend_validate_task_endpoint "$tmp" "$id" >/dev/null 2>&1; then
     rm -f "$tmp"
     printf 'SKIP %s: reconciled record would not validate (former_window=%s inconsistent with backend fields); leaving for manual review\n' "$id" "$fw"
     return 1
   fi
-  # Preserve the original file mode across the atomic replace.
-  chmod --reference="$meta" "$tmp" 2>/dev/null || true
+  # Preserve the original file mode across the atomic replace. `chmod --reference`
+  # is GNU-only, so read the mode portably (GNU stat, then BSD/macOS stat).
+  mode=$(stat -c %a "$meta" 2>/dev/null || stat -f %Lp "$meta" 2>/dev/null || true)
+  case "$mode" in
+    ''|*[!0-7]*) ;;
+    *) chmod "$mode" "$tmp" 2>/dev/null || true ;;
+  esac
   mv "$tmp" "$meta"
-  printf 'RECONCILED %s: restored window=%s, endpoint_task_id=%s, endpoint_retired=1\n' "$id" "$fw" "$id"
+  printf 'RECONCILED %s: restored window=%s, endpoint_task_id=%s%s\n' "$id" "$fw" "$id" "$note"
 }
 
 main() {
@@ -172,14 +224,14 @@ main() {
         rc=1
         continue
       fi
-      reconcile_one "$meta" "$id" || rc=1
+      reconcile_one "$meta" "$id" 1 || rc=1
     done
   else
     for meta in "$STATE"/*.meta; do
       [ -e "$meta" ] && [ ! -L "$meta" ] || continue
       id=$(basename "$meta" .meta)
       reconcile_id_safe "$id" || continue
-      reconcile_one "$meta" "$id" || rc=1
+      reconcile_one "$meta" "$id" 0 || rc=1
     done
   fi
   return "$rc"
