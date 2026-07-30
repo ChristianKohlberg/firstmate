@@ -29,6 +29,14 @@
 # declared scratch and the report at data/<task-id>/report.md is the work
 # product. Teardown proceeds only once the report exists and the shared
 # unresolved-decision completion gate verifies its captain-held inventory.
+# A record flagged `endpoint_retired=1` (written by bin/fm-reconcile-endpoint.sh
+# to replace the unsupported hand-edited `former_window=` convention) asserts its
+# runtime endpoint was retired. That claim is NOT trusted: before any destruction
+# teardown confirms from the live backend inventory (fm_backend_agent_state) that
+# the endpoint is confidently gone (dead|missing); a still-live, ambiguous, or
+# unverifiable endpoint is refused and task state is preserved. This gate is
+# additive - it never relaxes the landed-work checks - and, like them, applies
+# only on the non-force path.
 # Before destructive cleanup, teardown validates task check artifacts and any
 # matching quarantine entries as ordinary single-link files on the state
 # device. It refuses and preserves task state when that proof fails; otherwise
@@ -142,6 +150,26 @@ KIND=$(grep '^kind=' "$META" | cut -d= -f2- || true)
 [ -n "$KIND" ] || KIND=ship
 MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 [ -n "$MODE" ] || MODE=no-mistakes
+
+# Retired-endpoint verification gate. A record flagged `endpoint_retired=1`
+# (bin/fm-reconcile-endpoint.sh) claims its endpoint was retired; that claim is
+# not trusted. Confirm from the live backend inventory that no agent still owns
+# the endpoint before destroying anything: only a confidently gone endpoint
+# (dead|missing) may be retired, while a live, ambiguous, or unverifiable one is
+# refused. Additive to the full landed-work safety checks below, never a
+# replacement, and skipped by --force just like those checks.
+if [ "$FORCE" != "--force" ] && [ "$KIND" != secondmate ] \
+  && [ "$(fm_meta_get "$META" endpoint_retired)" = 1 ]; then
+  RETIRED_STATE=$(fm_backend_agent_state "$BACKEND" "$T" 2>/dev/null || echo unreadable)
+  case "$RETIRED_STATE" in
+    dead|missing) : ;;
+    *)
+      echo "REFUSED: task $ID is flagged endpoint-retired but the live inventory reports its endpoint as '$RETIRED_STATE', not a confirmed-gone endpoint; preserving task state." >&2
+      echo "Only a confirmed-gone endpoint can be retired. Recover the task or let it finish, then tear it down normally." >&2
+      exit 1
+      ;;
+  esac
+fi
 
 default_branch() {
   local ref branch

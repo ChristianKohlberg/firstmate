@@ -498,6 +498,111 @@ run_teardown() {
     "$TEARDOWN" task-x1 "$@"
 }
 
+# Flag the record as a reconciled retired-endpoint candidate (the supported shape
+# bin/fm-reconcile-endpoint.sh writes). Teardown must then confirm the endpoint is
+# gone from the live inventory before any destruction.
+add_endpoint_retired() {
+  local case_dir=$1
+  printf '%s\n' 'endpoint_retired=1' >> "$case_dir/state/task-x1.meta"
+}
+
+# Push the task branch to origin so its work is landed, isolating the retired-gate
+# behavior from the landed-work checks.
+land_on_origin_remote() {
+  local case_dir=$1
+  git -C "$case_dir/wt" push -q origin fm/task-x1
+  git -C "$case_dir/project" fetch -q origin
+}
+
+# Override the fake tmux so the recorded window is present AND its pane runs a
+# harness agent: fm_backend_tmux_agent_state then reports `alive`, standing in for
+# the pG case where a record claims a retired endpoint while an agent still lives.
+add_live_tmux_endpoint() {
+  local case_dir=$1
+  cat > "$case_dir/fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+  list-windows) printf '%s\n' 'fm-task-x1' ;;
+  display-message) printf '%s\n' 'claude' ;;
+esac
+exit 0
+SH
+  chmod +x "$case_dir/fakebin/tmux"
+}
+
+# A reconciled retired-endpoint record whose endpoint is genuinely gone (the
+# default fake tmux reports no such window -> `missing`) and whose work has
+# landed on origin is retired through the supported path: no --force, no hand-edit.
+test_endpoint_retired_gone_and_landed_allows() {
+  local case_dir rc
+  case_dir=$(make_case retired-gone-landed)
+  write_meta "$case_dir" no-mistakes ship
+  add_endpoint_retired "$case_dir"
+  wt_commit "$case_dir" "shippable work"
+  land_on_origin_remote "$case_dir"
+
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 0 "$rc" "retired-gone-landed: teardown should retire a gone endpoint with landed work"
+  ! grep -q REFUSED "$case_dir/stderr" || fail "retired-gone-landed: teardown printed a REFUSED line: $(cat "$case_dir/stderr")"
+  assert_absent "$case_dir/state/task-x1.meta" "retired-gone-landed: meta not cleaned up after retirement"
+  pass "endpoint-retired task with a gone endpoint and landed work is retired without --force"
+}
+
+# The retired-endpoint gate is additive: with the endpoint gone but the work
+# genuinely unlanded, the full landed-work test still refuses through the same path.
+test_endpoint_retired_gone_but_unlanded_refuses() {
+  local case_dir rc
+  case_dir=$(make_case retired-gone-unlanded)
+  write_meta "$case_dir" no-mistakes ship
+  add_endpoint_retired "$case_dir"
+  # Real content, never pushed, no PR, not on origin/main: genuinely unlanded.
+  wt_commit_file "$case_dir" feature.txt hello "unpushed work"
+
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 1 "$rc" "retired-gone-unlanded: teardown should refuse unlanded work"
+  grep -q REFUSED "$case_dir/stderr" || fail "retired-gone-unlanded: no REFUSED line in stderr"
+  grep -Fq "not on any remote and not landed" "$case_dir/stderr" \
+    || fail "retired-gone-unlanded: refusal was not the landed-work check: $(cat "$case_dir/stderr")"
+  assert_present "$case_dir/state/task-x1.meta" "retired-gone-unlanded: meta destroyed despite unlanded work"
+  pass "endpoint-retired gate does not weaken the landed-work test: unlanded work is still refused"
+}
+
+# The record claims a retired endpoint, but the live inventory shows a running
+# agent. Even with fully landed work (so the landed-work test would pass), the
+# gate must refuse and destroy nothing, deriving liveness from the inventory, not
+# the record's claim.
+test_endpoint_retired_but_live_agent_refuses() {
+  local case_dir rc
+  case_dir=$(make_case retired-live-agent)
+  write_meta "$case_dir" no-mistakes ship
+  add_endpoint_retired "$case_dir"
+  wt_commit "$case_dir" "shippable work"
+  land_on_origin_remote "$case_dir"
+  add_live_tmux_endpoint "$case_dir"
+
+  set +e
+  run_teardown "$case_dir" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  rc=$?
+  set -e
+
+  expect_code 1 "$rc" "retired-live-agent: teardown should refuse a live endpoint"
+  grep -Fq "flagged endpoint-retired" "$case_dir/stderr" \
+    || fail "retired-live-agent: refusal was not the retired-endpoint gate: $(cat "$case_dir/stderr")"
+  grep -Fq "reports its endpoint as 'alive'" "$case_dir/stderr" \
+    || fail "retired-live-agent: gate did not read liveness from the inventory: $(cat "$case_dir/stderr")"
+  assert_present "$case_dir/state/task-x1.meta" "retired-live-agent: meta destroyed while an agent was live"
+  assert_present "$case_dir/wt" "retired-live-agent: worktree destroyed while an agent was live"
+  pass "endpoint-retired record with a live agent is refused, never silently destroyed"
+}
+
 test_local_only_fork_remote_allows() {
   local case_dir rc
   case_dir=$(make_case fork-allow)
@@ -1378,6 +1483,9 @@ test_herdr_projection_teardown_retains_journal_when_close_unconfirmed() {
 }
 
 test_local_only_fork_remote_allows
+test_endpoint_retired_gone_and_landed_allows
+test_endpoint_retired_gone_but_unlanded_refuses
+test_endpoint_retired_but_live_agent_refuses
 test_teardown_prompts_tasks_axi_done_when_compatible
 test_teardown_manual_backend_prompts_hand_edit_even_when_tasks_axi_present
 test_local_only_truly_unpushed_refuses
