@@ -4,11 +4,12 @@
 # window= + endpoint_task_id=<id> + endpoint_retired=1), without probing any
 # backend, and idempotently.
 #
-# The endpoint_retired=1 marker is backend-gated: it is written only for tmux and
-# herdr, the backends fm_backend_agent_state can classify and teardown's
-# retirement gate can therefore clear. A zellij/orca/cmux record is still restored
-# to its canonical shape - so ordinary teardown can clean it up - but gets no
-# marker, since a flag teardown could never verify would strand the record.
+# The endpoint_retired=1 marker is backend-gated on fm_backend_agent_state_verifiable:
+# it is written only for tmux and herdr, the backends fm_backend_agent_state can
+# classify and teardown's retirement gate can therefore clear. A zellij/orca/cmux
+# record is still restored to its canonical shape - so ordinary teardown can clean
+# it up - but ends with no endpoint_retired line at all, including a hand-written
+# one, since a flag teardown could never verify would strand the record for good.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -198,6 +199,83 @@ test_unverified_backend_gets_no_retired_marker() {
   pass "reconcile: an unverifiable backend is restored to canonical shape without an un-clearable retired marker"
 }
 
+# A hand-written endpoint_retired=1 on an unverifiable backend is exactly the
+# hand-edit practice this migration replaces, and teardown's gate would refuse it
+# forever. Reconciliation must strip it, not merely decline to add one - otherwise
+# the record on disk contradicts the reported outcome and stays un-cleanable.
+test_unverified_backend_strips_preexisting_retired_marker() {
+  local home state id=zjhand out
+  home=$(make_home zellij-preexisting-marker)
+  state="$home/state"
+  fm_write_meta "$state/$id.meta" \
+    "former_window=zsession:5" \
+    "endpoint_retired=1" \
+    "worktree=/tmp/none" "project=/tmp/none" \
+    "harness=claude" "kind=ship" "mode=no-mistakes" "backend=zellij" \
+    "zellij_session=zsession" "zellij_tab_id=4" "zellij_pane_id=5"
+
+  out=$(run_reconcile "$home" "$id") || fail "zellij reconcile exited nonzero: $out"
+  assert_contains "$out" "RECONCILED $id" "expected a RECONCILED line"
+  assert_contains "$out" "no endpoint_retired marker" "RECONCILED line should say the marker was withheld"
+
+  assert_grep "window=zsession:5" "$state/$id.meta" "canonical window= not restored"
+  assert_grep "endpoint_task_id=$id" "$state/$id.meta" "endpoint_task_id binding not restored"
+  assert_no_grep "former_window=" "$state/$id.meta" "stray former_window= remained"
+  assert_no_grep "endpoint_retired" "$state/$id.meta" \
+    "a pre-existing endpoint_retired must be stripped on an unverifiable backend"
+
+  fm_backend_validate_task_endpoint "$state/$id.meta" "$id" \
+    || fail "reconciled zellij record does not pass fm_backend_validate_task_endpoint"
+  pass "reconcile: a hand-written retired marker on an unverifiable backend is stripped, not carried forward"
+}
+
+# Same stranding, reached without a former_window: a fully canonical zellij record
+# that someone hand-flagged. Reconciliation is the supported tool, so it must drop
+# the marker here too rather than reporting the record as already fine.
+test_canonical_unverified_backend_drops_retired_marker() {
+  local home state id=zjcanon out second
+  home=$(make_home zellij-canonical-marker)
+  state="$home/state"
+  fm_write_meta "$state/$id.meta" \
+    "window=zsession:7" \
+    "endpoint_task_id=$id" \
+    "endpoint_retired=1" \
+    "worktree=/tmp/none" "project=/tmp/none" \
+    "harness=claude" "kind=ship" "mode=no-mistakes" "backend=zellij" \
+    "zellij_session=zsession" "zellij_tab_id=6" "zellij_pane_id=7"
+
+  out=$(run_reconcile "$home" "$id") || fail "canonical zellij reconcile exited nonzero: $out"
+  assert_contains "$out" "RECONCILED $id" "expected the marker drop to be reported"
+  assert_contains "$out" "teardown cannot verify" "outcome line should name the reason"
+  assert_no_grep "endpoint_retired" "$state/$id.meta" "un-clearable marker was left on a canonical record"
+  assert_grep "window=zsession:7" "$state/$id.meta" "validated endpoint was disturbed"
+  fm_backend_validate_task_endpoint "$state/$id.meta" "$id" \
+    || fail "record no longer validates after dropping the marker"
+
+  second=$(run_reconcile "$home" "$id") || fail "second run exited nonzero: $second"
+  assert_contains "$second" "OK $id: already canonical" "re-run should settle to a no-op OK"
+  pass "reconcile: an un-clearable marker on an already-canonical record is dropped, restoring ordinary teardown"
+}
+
+# A verified backend keeps its marker on the already-canonical path: teardown's
+# gate can clear it, so there is nothing to strip.
+test_canonical_verified_backend_keeps_retired_marker() {
+  local home state id=t2 out before
+  home=$(make_home tmux-canonical-marker)
+  state="$home/state"
+  fm_write_meta "$state/$id.meta" \
+    "window=firstmate:fm-$id" \
+    "endpoint_task_id=$id" \
+    "endpoint_retired=1" \
+    "worktree=/tmp/none" "project=/tmp/none" "kind=ship" "mode=no-mistakes"
+  before=$(cat "$state/$id.meta")
+
+  out=$(run_reconcile "$home" "$id") || fail "tmux canonical reconcile exited nonzero: $out"
+  assert_contains "$out" "OK $id: already canonical" "a verified backend's marker should be left alone"
+  [ "$(cat "$state/$id.meta")" = "$before" ] || fail "canonical tmux record was mutated"
+  pass "reconcile: a verified backend keeps its endpoint_retired marker untouched"
+}
+
 # The usage header promises a non-zero exit when a NAMED record could not be
 # reconciled or validated; a caller chaining `reconcile && teardown` depends on it.
 test_named_unreconcilable_record_exits_nonzero() {
@@ -253,5 +331,8 @@ test_inconsistent_former_window_is_preserved
 test_conflicting_window_and_former_window_is_preserved
 test_stray_matching_former_window_is_dropped
 test_unverified_backend_gets_no_retired_marker
+test_unverified_backend_strips_preexisting_retired_marker
+test_canonical_unverified_backend_drops_retired_marker
+test_canonical_verified_backend_keeps_retired_marker
 test_named_unreconcilable_record_exits_nonzero
 test_endpoint_task_id_mismatch_is_preserved
