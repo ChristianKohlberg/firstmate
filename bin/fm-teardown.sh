@@ -29,6 +29,17 @@
 # declared scratch and the report at data/<task-id>/report.md is the work
 # product. Teardown proceeds only once the report exists and the shared
 # unresolved-decision completion gate verifies its captain-held inventory.
+# A record flagged `endpoint_retired=1` (written by bin/fm-reconcile-endpoint.sh
+# to replace the unsupported hand-edited `former_window=` convention) asserts its
+# runtime endpoint was retired. That claim is NOT trusted: before any destruction
+# teardown confirms from the live backend inventory (fm_backend_agent_state) that
+# the endpoint is confidently gone (dead|missing); a still-live, ambiguous, or
+# unverifiable endpoint is refused and task state is preserved, as is a marker
+# that is not an exact single `endpoint_retired=1`. This gate is additive - it
+# never relaxes the landed-work checks - and, like them, applies only on the
+# non-force path of an ordinary ship or scout teardown; an explicit
+# `kind=secondmate` retirement keeps its own in-flight-crewmate gate below
+# instead.
 # Before destructive cleanup, teardown validates task check artifacts and any
 # matching quarantine entries as ordinary single-link files on the state
 # device. It refuses and preserves task state when that proof fails; otherwise
@@ -142,6 +153,45 @@ KIND=$(grep '^kind=' "$META" | cut -d= -f2- || true)
 [ -n "$KIND" ] || KIND=ship
 MODE=$(grep '^mode=' "$META" | cut -d= -f2- || true)
 [ -n "$MODE" ] || MODE=no-mistakes
+
+# Retired-endpoint verification gate. A record flagged `endpoint_retired=1`
+# (bin/fm-reconcile-endpoint.sh) claims its endpoint was retired; that claim is
+# not trusted. Confirm from the live backend inventory that no agent still owns
+# the endpoint before destroying anything: only a confidently gone endpoint
+# (dead|missing) may be retired, while a live, ambiguous, or unverifiable one is
+# refused. Additive to the full landed-work safety checks below, never a
+# replacement, and skipped by --force just like those checks. An explicit
+# `kind=secondmate` retirement is out of scope here: a secondmate home is retired
+# through its own in-flight-crewmate gate, not through a task endpoint claim.
+#
+# The gate is deliberately fail-closed in both directions. A present
+# `endpoint_retired` key with any value other than a single exact `1` is an
+# unrecognized marker, not a licence to skip verification, so it refuses like
+# every other missing, empty, duplicate, or malformed endpoint field. And the
+# probe is passive: it reads the inventory as it stands and never starts a
+# backend server to make the answer legible. An endpoint the classifier cannot
+# read - including a herdr session whose server is not running, which it reports
+# as `unreadable` - therefore refuses, because this gate authorizes destruction;
+# the recovery is to start the server and retry, not to widen the gate.
+RETIRED_KEY_COUNT=$(grep -c '^endpoint_retired=' "$META" 2>/dev/null || true)
+case "$RETIRED_KEY_COUNT" in ''|*[!0-9]*) RETIRED_KEY_COUNT=0 ;; esac
+if [ "$FORCE" != "--force" ] && [ "$KIND" != secondmate ] && [ "$RETIRED_KEY_COUNT" -ge 1 ]; then
+  RETIRED_FLAG=$(fm_meta_get "$META" endpoint_retired)
+  if [ "$RETIRED_KEY_COUNT" -ne 1 ] || [ "$RETIRED_FLAG" != 1 ]; then
+    echo "REFUSED: task $ID carries an unrecognized endpoint_retired marker ('$RETIRED_FLAG', $RETIRED_KEY_COUNT occurrence(s)); only an exact single endpoint_retired=1 is a supported retirement claim; preserving task state." >&2
+    echo "Run 'bin/fm-reconcile-endpoint.sh $ID' to normalize the marker instead of hand-editing it, then retry." >&2
+    exit 1
+  fi
+  RETIRED_STATE=$(fm_backend_agent_state "$BACKEND" "$T" 2>/dev/null || echo unreadable)
+  case "$RETIRED_STATE" in
+    dead|missing) : ;;
+    *)
+      echo "REFUSED: task $ID is flagged endpoint-retired but the live inventory reports its endpoint as '$RETIRED_STATE', not a confirmed-gone endpoint; preserving task state." >&2
+      echo "Only a confirmed-gone endpoint can be retired. Recover the task or let it finish, then tear it down normally." >&2
+      exit 1
+      ;;
+  esac
+fi
 
 default_branch() {
   local ref branch

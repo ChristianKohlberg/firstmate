@@ -884,9 +884,23 @@ fm_backend_target_exists() {  # <backend> <target> [expected-label]
 # classifier. Zellij remains unverified because its secondmate ghost-tab and
 # agent-process recovery path has not been empirically validated. Orca and cmux
 # do not support secondmate spawns.
+#
+# fm_backend_agent_state_verifiable is the single owner of which backends have a
+# recovery classifier at all - fm_backend_agent_state consults it before
+# dispatching, and callers that must know whether an answer other than
+# `unverified` is even possible (bin/fm-reconcile-endpoint.sh's endpoint_retired
+# marker policy) ask it instead of restating the set.
+fm_backend_agent_state_verifiable() {  # <backend>
+  case "${1-}" in
+    tmux|herdr) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 fm_backend_agent_state() {  # <backend> <target>
   local backend=$1 target=$2
   fm_backend_source "$backend" || { printf 'unverified'; return 0; }
+  fm_backend_agent_state_verifiable "$backend" || { printf 'unverified'; return 0; }
   case "$backend" in
     tmux) fm_backend_tmux_agent_state "$target" ;;
     herdr) fm_backend_herdr_agent_state "$target" ;;
